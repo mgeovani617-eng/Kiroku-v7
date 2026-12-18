@@ -1,0 +1,120 @@
+# Compila el APK de Kiroku en GitHub Actions.
+#
+# Cómo usarlo:
+#   1. Sube a la RAÍZ del repositorio: kiroku-app.zip (el proyecto comprimido)
+#      y este archivo en .github/workflows/build-apk.yml
+#   2. Actions → Build Kiroku APK → Run workflow → elige arm64 o universal.
+#   3. Descarga el artefacto "kiroku-apk" y pasa el APK al móvil.
+#
+# El workflow DESCOMPRIME el zip y compila con Flutter 3.24.5. Si el repo
+# tiene las fuentes sueltas (pubspec.yaml en la raíz), también compila igual.
+
+name: Build Kiroku APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      abi:
+        description: "Tipo de APK"
+        required: false
+        default: "arm64"
+        type: choice
+        options:
+          - arm64
+          - universal
+  push:
+    branches: [main, master]
+    paths:
+      - "kiroku-app.zip"
+      - "pubspec.yaml"
+      - "lib/**"
+      - ".github/workflows/build-apk.yml"
+
+jobs:
+  build:
+    name: Descomprimir y compilar APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    steps:
+      - name: Descargar el repositorio
+        uses: actions/checkout@v4
+
+      - name: Descomprimir kiroku-app.zip (si existe) y preparar las fuentes
+        run: |
+          set -e
+          if [ -f kiroku-app.zip ]; then
+            rm -rf .src && mkdir .src
+            unzip -o -q kiroku-app.zip -d .src
+            PUBSPEC=$(find .src -maxdepth 3 -name pubspec.yaml -type f | head -1)
+            if [ -z "$PUBSPEC" ]; then
+              echo "::error::kiroku-app.zip no contiene pubspec.yaml"
+              exit 1
+            fi
+            SRC_DIR=$(dirname "$PUBSPEC")
+            echo "Fuentes detectadas en: $SRC_DIR"
+            cp -a "$SRC_DIR"/. .
+            rm -rf .src
+          else
+            echo "No hay zip: se compilan las fuentes sueltas del repositorio."
+          fi
+          test -f pubspec.yaml || { echo "::error::no se encontró pubspec.yaml"; exit 1; }
+
+      - name: Java 17 (requerido por Android Gradle)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Flutter 3.24.5 (con caché)
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: 3.24.5
+          channel: stable
+          cache: true
+
+      - name: flutter pub get
+        run: flutter pub get
+
+      - name: flutter analyze (debe salir limpio)
+        run: flutter analyze
+
+      - name: Version de la app (desde pubspec.yaml)
+        id: ver
+        run: |
+          VERSION=$(grep -E '^version:' pubspec.yaml | sed -E 's/^version:[[:space:]]*//' | cut -d'+' -f1)
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Kiroku versión: $VERSION"
+
+      - name: Compilar APK arm64 (móviles modernos)
+        if: ${{ github.event_name == 'push' || inputs.abi == 'arm64' }}
+        run: flutter build apk --release --split-per-abi
+
+      - name: Compilar APK universal (todos los móviles)
+        if: ${{ github.event_name != 'push' && inputs.abi == 'universal' }}
+        run: flutter build apk --release
+
+      - name: Preparar artefactos
+        run: |
+          set -e
+          mkdir -p apk-out
+          VERSION="${{ steps.ver.outputs.version }}"
+          shopt -s nullglob
+          for f in build/app/outputs/flutter-apk/*.apk; do
+            base=$(basename "$f")
+            case "$base" in
+              app-arm64-v8a-release.apk)  cp "$f" "apk-out/Kiroku-v$VERSION-arm64.apk";;
+              app-armeabi-v7a-release.apk) cp "$f" "apk-out/Kiroku-v$VERSION-arm32.apk";;
+              app-x86_64-release.apk)     cp "$f" "apk-out/Kiroku-v$VERSION-x86_64.apk";;
+              app-release.apk)            cp "$f" "apk-out/Kiroku-v$VERSION-universal.apk";;
+            esac
+          done
+          ls -la apk-out
+
+      - name: Subir el APK (artefacto kiroku-apk)
+        uses: actions/upload-artifact@v4
+        with:
+          name: kiroku-apk
+          path: apk-out/*.apk
+          if-no-files-found: error
+          retention-days: 14
